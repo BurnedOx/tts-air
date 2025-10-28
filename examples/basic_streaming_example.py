@@ -6,7 +6,7 @@ from neuttsair.neutts import NeuTTSAir
 import pyaudio
 
 
-def main(input_text, ref_codes_path, ref_text, backbone):
+def main(input_text, ref_codes_path, ref_text, backbone, backend="ggml"):
     assert backbone in ["neuphonic/neutts-air-q4-gguf", "neuphonic/neutts-air-q8-gguf"], "Must be a GGUF ckpt as streaming is only currently supported by llama-cpp."
     
     # Initialize NeuTTSAir with the desired model and codec
@@ -14,7 +14,8 @@ def main(input_text, ref_codes_path, ref_text, backbone):
         backbone_repo=backbone,
         backbone_device="cpu",
         codec_repo="neuphonic/neucodec-onnx-decoder",
-        codec_device="cpu"
+        codec_device="cpu",
+        backend=backend
     )
 
     # Check if ref_text is a path if it is read it if not just return string
@@ -73,10 +74,16 @@ if __name__ == "__main__":
         help="Path to save the output audio"
     )
     parser.add_argument(
-        "--backbone", 
-        type=str, 
-        default="neuphonic/neutts-air-q8-gguf", 
+        "--backbone",
+        type=str,
+        default="neuphonic/neutts-air-q8-gguf",
         help="Huggingface repo containing the backbone checkpoint. Must be GGUF."
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="ggml",
+        help="Backend to use: ggml (for streaming), auto, pytorch, mlx"
     )
     args = parser.parse_args()
     main(
@@ -84,4 +91,5 @@ if __name__ == "__main__":
         ref_codes_path=args.ref_codes,
         ref_text=args.ref_text,
         backbone=args.backbone,
+        backend=args.backend,
     )

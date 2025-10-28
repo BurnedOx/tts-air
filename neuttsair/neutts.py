@@ -9,6 +9,19 @@ from neucodec import NeuCodec, DistillNeuCodec
 from phonemizer.backend import EspeakBackend
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextIteratorStreamer
 from threading import Thread
+from phonemizer.backend.espeak.wrapper import EspeakWrapper
+_ESPEAK_LIBRARY = '/opt/homebrew/Cellar/espeak/1.48.04_1/lib/libespeak.1.1.48.dylib'  #use the Path to the library.
+EspeakWrapper.set_library(_ESPEAK_LIBRARY)
+
+# MLX imports (optional)
+try:
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm import load, generate
+    from mlx_lm.sample_utils import make_sampler
+    MLX_AVAILABLE = True
+except ImportError:
+    MLX_AVAILABLE = False
 
 
 def _linear_overlap_add(frames: list[np.ndarray], stride: int) -> np.ndarray:
@@ -46,6 +59,7 @@ class NeuTTSAir:
         backbone_device="cpu",
         codec_repo="neuphonic/neucodec",
         codec_device="cpu",
+        backend="auto",  # auto, pytorch, mlx, ggml
     ):
 
         # Consts
@@ -58,9 +72,21 @@ class NeuTTSAir:
         self.streaming_lookback = 50
         self.streaming_stride_samples = self.streaming_frames_per_chunk * self.hop_length
 
+        # Backend selection
+        self.backend_type = backend
+        if backend == "auto":
+            # Auto-select backend based on availability and device
+            if MLX_AVAILABLE and backbone_device in ["cpu", "gpu"] and "gguf" not in backbone_repo:
+                self.backend_type = "mlx"
+            elif backbone_repo.endswith("gguf"):
+                self.backend_type = "ggml"
+            else:
+                self.backend_type = "pytorch"
+
         # ggml & onnx flags
         self._is_quantized_model = False
         self._is_onnx_codec = False
+        self._is_mlx_model = False
 
         # HF tokenizer
         self.tokenizer = None
@@ -79,11 +105,10 @@ class NeuTTSAir:
         self.watermarker = perth.PerthImplicitWatermarker()
 
     def _load_backbone(self, backbone_repo, backbone_device):
-        print(f"Loading backbone from: {backbone_repo} on {backbone_device} ...")
+        print(f"Loading backbone from: {backbone_repo} on {backbone_device} using {self.backend_type} backend...")
 
         # GGUF loading
-        if backbone_repo.endswith("gguf"):
-
+        if backbone_repo.endswith("gguf") or self.backend_type == "ggml":
             try:
                 from llama_cpp import Llama
             except ImportError as e:
@@ -104,6 +129,21 @@ class NeuTTSAir:
             )
             self._is_quantized_model = True
 
+        # MLX loading
+        elif self.backend_type == "mlx":
+            if not MLX_AVAILABLE:
+                raise ImportError(
+                    "MLX backend requested but MLX is not available. "
+                    "Please install it with:\n"
+                    "    pip install mlx mlx-lm"
+                )
+            
+            print("Loading MLX model...")
+            self.mlx_model, self.mlx_tokenizer = load(backbone_repo)
+            self._is_mlx_model = True
+            self.tokenizer = self.mlx_tokenizer
+
+        # PyTorch loading (default)
         else:
             self.tokenizer = AutoTokenizer.from_pretrained(backbone_repo)
             self.backbone = AutoModelForCausalLM.from_pretrained(backbone_repo).to(
@@ -158,6 +198,8 @@ class NeuTTSAir:
         # Generate tokens
         if self._is_quantized_model:
             output_str = self._infer_ggml(ref_codes, ref_text, text)
+        elif self._is_mlx_model:
+            output_str = self._infer_mlx(ref_codes, ref_text, text)
         else:
             prompt_ids = self._apply_chat_template(ref_codes, ref_text, text)
             output_str = self._infer_torch(prompt_ids)
@@ -178,11 +220,12 @@ class NeuTTSAir:
             ref_text (str): Reference text for reference audio. Defaults to None.
         Yields:
             np.ndarray: Generated speech waveform.
-        """ 
+        """
 
         if self._is_quantized_model:
             return self._infer_stream_ggml(ref_codes, ref_text, text)
-
+        elif self._is_mlx_model:
+            raise NotImplementedError("Streaming is not implemented for the MLX backend yet!")
         else:
             raise NotImplementedError("Streaming is not implemented for the torch backend!")
 
@@ -291,6 +334,39 @@ class NeuTTSAir:
             stop=["<|SPEECH_GENERATION_END|>"],
         )
         output_str = output["choices"][0]["text"]
+        return output_str
+
+    def _infer_mlx(self, ref_codes: list[int], ref_text: str, input_text: str) -> str:
+        """Perform inference using MLX backend"""
+        ref_text = self._to_phones(ref_text)
+        input_text = self._to_phones(input_text)
+
+        codes_str = "".join([f"<|speech_{idx}|>" for idx in ref_codes])
+        prompt = (
+            f"user: Convert the text to speech:<|TEXT_PROMPT_START|>{ref_text} {input_text}"
+            f"<|TEXT_PROMPT_END|>\nassistant:<|SPEECH_GENERATION_START|>{codes_str}"
+        )
+        
+        # Use MLX generation with sampler
+        sampler = make_sampler(
+            temp=0.7,
+            top_p=0.9,
+        )
+        response = generate(
+            self.mlx_model,
+            self.mlx_tokenizer,
+            prompt=prompt,
+            max_tokens=self.max_context,
+            sampler=sampler,
+        )
+        
+        # Extract the generated text
+        output_str = response.strip()
+        
+        # Find where the speech generation should end
+        if "<|SPEECH_GENERATION_END|>" in output_str:
+            output_str = output_str.split("<|SPEECH_GENERATION_END|>")[0] + "<|SPEECH_GENERATION_END|>"
+        
         return output_str
 
     def _infer_stream_ggml(self, ref_codes: torch.Tensor, ref_text: str, input_text: str) -> Generator[np.ndarray, None, None]:
